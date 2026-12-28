@@ -7,6 +7,7 @@
 # See https://aboutcode.org for more information about nexB OSS projects.
 #
 
+import textwrap
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -175,3 +176,37 @@ def test_advisories_count_empty(mock_vcs_response, mock_fetch_via_vcs):
     # Test that advisories_count returns 0 for an empty directory
     count = pipeline.advisories_count()
     assert count == 0
+
+
+def test_collect_advisories_with_real_parser(tmp_path):
+    from vulnerabilities.pipelines.v2_importers.pypa_importer import PyPaImporterPipeline
+
+    folder = tmp_path / "vulns" / "example-package"
+    folder.mkdir(parents=True)
+    (folder / "PYSEC-2099-1.yaml").write_text(
+        textwrap.dedent(
+            """\
+            id: PYSEC-2099-1
+            affected:
+              - package:
+                  name: example-package
+                  ecosystem: PyPI
+                versions:
+                  - 1.0.0
+            """
+        )
+    )
+
+    pipeline = PyPaImporterPipeline()
+    pipeline.vcs_response = MagicMock(dest_dir=str(tmp_path))
+    advisory = next(pipeline.collect_advisories())
+
+    assert advisory.advisory_id == "example-package/PYSEC-2099-1"
+    assert advisory.url == (
+        "https://github.com/pypa/advisory-database/blob/main/"
+        "vulns/example-package/PYSEC-2099-1.yaml"
+    )
+    [affected] = advisory.affected_packages
+    assert affected.package.type == "pypi"
+    assert affected.package.name == "example-package"
+    assert str(affected.affected_version_range) == "vers:pypi/1.0.0"
