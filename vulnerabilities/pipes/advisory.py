@@ -370,10 +370,10 @@ def insert_advisory_v2(
     )
     advisory_obj.exploitability = round(exploitability, 1) if exploitability is not None else None
     advisory_obj.risk_score = round(risk_score, 1) if risk_score is not None else None
-    cur = datetime.now(timezone.utc)
-    if not advisory.affected_packages:
-        advisory_obj._all_impacts_unfurled_at = cur
-        advisory_obj._all_impacts_unfurled_successfully_at = cur
+    # Note: advisories without affected packages intentionally keep their
+    # unfurled timestamps unset here. That lets the marking pipeline select
+    # them, so they can regroup (and clean up) packages from previous
+    # revisions of the same AVID.
     advisory_obj.save()
 
     # Withdrawn, Rejected or Invalid advisor do not affect any packages.

@@ -64,6 +64,8 @@ class APIV3TestCase(APITestCase):
         )
         self.impact.affecting_packages.add(self.package)
         self.impact.fixed_by_packages.add(self.package2)
+        self.advisory._all_impacts_unfurled_at = timezone.now()
+        self.advisory.save()
 
         self.client = APIClient(enforce_csrf_checks=True)
 
@@ -1048,3 +1050,96 @@ class APIV3WithdrawnTestCase(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         results = response.data["results"]
         self.assertEqual(len(results), 0)
+
+
+class APIV3PublishedRevisionChangeTestCase(APITestCase):
+    """A published revision that moves/removes affected packages must not leave
+    stale AdvisorySets visible through the detailed (details=True) API."""
+
+    def setUp(self):
+        self.logger = TestLogger()
+        self.client = APIClient(enforce_csrf_checks=True)
+        self.allow_request_patcher = patch(
+            "vulnerabilities.throttling.PermissionBasedUserRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.allow_request_patcher.start()
+        self.addCleanup(self.allow_request_patcher.stop)
+
+        self.anon_patcher = patch(
+            "rest_framework.throttling.AnonRateThrottle.allow_request",
+            return_value=True,
+        )
+        self.anon_patcher.start()
+        self.addCleanup(self.anon_patcher.stop)
+
+    def make_advisory(self, summary, affected):
+        return AdvisoryDataV2(
+            summary=summary,
+            aliases=["CVE-2025-0001"],
+            references=[],
+            severities=[],
+            weaknesses=[],
+            affected_packages=[
+                AffectedPackageV2(
+                    package=PackageURL.from_string(purl),
+                    affected_version_range=VersionRange.from_string(version_range),
+                    fixed_version_range=VersionRange.from_string("vers:npm/4.0.1"),
+                    introduced_by_commit_patches=[],
+                    fixed_by_commit_patches=[],
+                )
+                for purl, version_range in affected
+            ],
+            patches=[],
+            advisory_id="GHSA-1234",
+            url="https://example.com/advisory",
+        )
+
+    def import_and_mark(self, advisory):
+        obj = insert_advisory_v2(
+            advisory=advisory,
+            pipeline_id="test_pipeline_v2",
+            logger=self.logger.write,
+            datasource_id="test",
+        )
+        obj.impacted_packages.all().update(last_range_unfurl_at=timezone.now())
+        MarkUnfurlVersionRangePipeline().execute()
+        return obj
+
+    def affected_ids_for(self, purl):
+        response = self.client.post(
+            reverse("package-v3-list"),
+            data={"purls": [purl], "details": True},
+            format="json",
+            HTTP_USER_AGENT="VCIO_API_AGENT",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return [
+            advisory["advisory_id"]
+            for advisory in response.data["results"][0]["affected_by_vulnerabilities"]
+        ]
+
+    def import_initial_foobar(self):
+        self.import_and_mark(
+            self.make_advisory("v1", [("pkg:npm/foobar", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        self.assertEqual(self.affected_ids_for("pkg:npm/foobar@3.2.1"), ["GHSA-1234"])
+
+    def test_published_version_change(self):
+        self.import_initial_foobar()
+        self.import_and_mark(self.make_advisory("v2", [("pkg:npm/foobar", "vers:npm/=1.0.0")]))
+        self.assertEqual(self.affected_ids_for("pkg:npm/foobar@3.2.1"), [])
+        self.assertEqual(self.affected_ids_for("pkg:npm/foobar@1.0.0"), ["GHSA-1234"])
+
+    def test_published_package_change(self):
+        self.import_initial_foobar()
+        self.import_and_mark(
+            self.make_advisory("v2", [("pkg:npm/otherpkg", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        self.assertEqual(self.affected_ids_for("pkg:npm/foobar@3.2.1"), [])
+        self.assertEqual(self.affected_ids_for("pkg:npm/otherpkg@3.2.1"), ["GHSA-1234"])
+
+    def test_published_empty_impacts(self):
+        self.import_initial_foobar()
+        self.import_and_mark(self.make_advisory("v2 emptied", []))
+        self.assertEqual(self.affected_ids_for("pkg:npm/foobar@3.2.1"), [])

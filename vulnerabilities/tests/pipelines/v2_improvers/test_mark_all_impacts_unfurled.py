@@ -11,7 +11,13 @@ from unittest import mock
 
 import pytest
 from django.utils import timezone
+from packageurl import PackageURL
+from univers.version_range import VersionRange
 
+from vulnerabilities.importer import AdvisoryDataV2
+from vulnerabilities.importer import AdvisoryStatus
+from vulnerabilities.importer import AffectedPackageV2
+from vulnerabilities.models import AdvisorySet
 from vulnerabilities.models import AdvisoryV2
 from vulnerabilities.models import ImpactedPackage
 from vulnerabilities.pipelines.v2_improvers.mark_unfurl_version_range import (
@@ -26,6 +32,8 @@ from vulnerabilities.pipelines.v2_improvers.mark_unfurl_version_range import (
 from vulnerabilities.pipelines.v2_improvers.mark_unfurl_version_range import (
     latest_advisories_with_all_impacts_unfurled_successfully,
 )
+from vulnerabilities.pipes.advisory import insert_advisory_v2
+from vulnerabilities.tests.pipelines import TestLogger
 
 
 @pytest.mark.django_db
@@ -455,3 +463,123 @@ class TestLatestAdvisoriesWithAllImpactsUnfurledAttempted:
             "ghsa/5",
             "ghsa/7",
         ]
+
+
+@pytest.mark.django_db
+class TestCompleteAdvisoriesImportRegroupsPreviousRevisions:
+    """A new revision must also regroup packages from previous revisions of the same AVID."""
+
+    def setup_method(self):
+        self.logger = TestLogger()
+
+    def make_advisory(
+        self,
+        summary,
+        affected,
+        status=AdvisoryStatus.PUBLISHED,
+        advisory_id="GHSA-1234",
+        aliases=None,
+    ):
+        return AdvisoryDataV2(
+            summary=summary,
+            aliases=aliases or ["CVE-2025-0001"],
+            references=[],
+            severities=[],
+            weaknesses=[],
+            affected_packages=[
+                AffectedPackageV2(
+                    package=PackageURL.from_string(purl),
+                    affected_version_range=VersionRange.from_string(version_range),
+                    fixed_version_range=VersionRange.from_string("vers:npm/4.0.1"),
+                    introduced_by_commit_patches=[],
+                    fixed_by_commit_patches=[],
+                )
+                for purl, version_range in affected
+            ],
+            patches=[],
+            advisory_id=advisory_id,
+            status=status,
+            url="https://example.com/advisory",
+        )
+
+    def import_and_mark(self, advisory):
+        obj = insert_advisory_v2(
+            advisory=advisory,
+            pipeline_id="test_pipeline_v2",
+            logger=self.logger.write,
+            datasource_id="test",
+        )
+        obj.impacted_packages.all().update(last_range_unfurl_at=timezone.now())
+        MarkUnfurlVersionRangePipeline().mark_all_impacts_unfurled()
+        return obj
+
+    def affecting_sets_for(self, purl):
+        return AdvisorySet.objects.filter(package__package_url=purl, relation_type="affecting")
+
+    def import_initial_foobar(self):
+        self.import_and_mark(
+            self.make_advisory("v1", [("pkg:npm/foobar", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        assert self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()
+
+    def test_version_change_removes_old_version_set(self):
+        self.import_initial_foobar()
+        self.import_and_mark(self.make_advisory("v2", [("pkg:npm/foobar", "vers:npm/=1.0.0")]))
+        assert not self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()
+        assert self.affecting_sets_for("pkg:npm/foobar@1.0.0").exists()
+
+    def test_package_change_removes_old_package_set(self):
+        self.import_initial_foobar()
+        self.import_and_mark(
+            self.make_advisory("v2", [("pkg:npm/otherpkg", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        assert not self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()
+        assert self.affecting_sets_for("pkg:npm/otherpkg@3.2.1").exists()
+
+    def test_empty_impact_revision_removes_old_package_set(self):
+        self.import_initial_foobar()
+        self.import_and_mark(self.make_advisory("v2 emptied", []))
+        assert not self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()
+        assert not self.affecting_sets_for("pkg:npm/foobar@4.0.0").exists()
+
+    def test_three_successive_revisions_clean_all_previous_packages(self):
+        self.import_initial_foobar()
+        self.import_and_mark(
+            self.make_advisory("v2", [("pkg:npm/otherpkg", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        self.import_and_mark(
+            self.make_advisory("v3", [("pkg:npm/newpkg", "vers:npm/>=3.2.1|<=4.0.0")])
+        )
+        assert not self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()
+        assert not self.affecting_sets_for("pkg:npm/otherpkg@3.2.1").exists()
+        assert self.affecting_sets_for("pkg:npm/newpkg@3.2.1").exists()
+
+    def test_other_advisory_set_for_old_package_remains(self):
+        self.import_initial_foobar()
+        # A different advisory (different AVID) affecting the same package version.
+        self.import_and_mark(
+            self.make_advisory(
+                "other advisory",
+                [("pkg:npm/foobar", "vers:npm/>=3.2.1|<=4.0.0")],
+                advisory_id="GHSA-9999",
+                aliases=["CVE-2025-9999"],
+            )
+        )
+        other_sets = self.affecting_sets_for("pkg:npm/foobar@3.2.1")
+        assert other_sets.count() == 2
+
+        self.import_and_mark(self.make_advisory("v2", [("pkg:npm/foobar", "vers:npm/=1.0.0")]))
+        remaining = self.affecting_sets_for("pkg:npm/foobar@3.2.1")
+        assert remaining.count() == 1
+        assert remaining.first().primary_advisory.avid == "test/GHSA-9999"
+
+    def test_withdrawn_revision_removes_old_package_set(self):
+        self.import_initial_foobar()
+        self.import_and_mark(
+            self.make_advisory(
+                "v2 withdrawn",
+                [("pkg:npm/foobar", "vers:npm/>=3.2.1|<=4.0.0")],
+                status=AdvisoryStatus.WITHDRAWN,
+            )
+        )
+        assert not self.affecting_sets_for("pkg:npm/foobar@3.2.1").exists()

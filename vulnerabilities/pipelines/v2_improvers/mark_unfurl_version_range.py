@@ -149,18 +149,40 @@ def complete_advisories_import(advisory_ids, successful_advisory_ids=[]):
         )
     )
 
-    fixed_by_package_ids = set(
-        ImpactedPackageFixedBy.objects.filter(
-            impacted_package__advisory_id__in=advisory_ids
+    compute_package_risk_score_bulk(PackageV2.objects.filter(id__in=affecting_package_ids))
+
+    # Collect packages from every revision of the processed advisories' AVIDs,
+    # not only from the newly processed revisions. A package that was affected
+    # by an earlier revision but is absent (or unfurled differently) in the new
+    # revision still needs regrouping so its stale AdvisorySet records are
+    # removed. AVIDs are exact identities (datasource_id/advisory_id), so
+    # unrelated advisory histories cannot be mixed here.
+    avids = set(AdvisoryV2.objects.filter(id__in=advisory_ids).values_list("avid", flat=True))
+    avids.discard("")
+
+    all_revision_affecting_package_ids = set(
+        ImpactedPackageAffecting.objects.filter(
+            impacted_package__advisory__avid__in=avids
         ).values_list(
             "package_id",
             flat=True,
         )
     )
 
-    compute_package_risk_score_bulk(PackageV2.objects.filter(id__in=affecting_package_ids))
+    all_revision_fixed_by_package_ids = set(
+        ImpactedPackageFixedBy.objects.filter(
+            impacted_package__advisory__avid__in=avids
+        ).values_list(
+            "package_id",
+            flat=True,
+        )
+    )
 
-    group_package_ids = affecting_package_ids | fixed_by_package_ids
+    group_package_ids = (
+        affecting_package_ids
+        | all_revision_affecting_package_ids
+        | all_revision_fixed_by_package_ids
+    )
 
     packages = PackageV2.objects.filter(
         id__in=group_package_ids, type__in=TYPES_WITH_MULTIPLE_IMPORTERS
